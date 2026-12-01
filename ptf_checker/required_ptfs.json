@@ -1,0 +1,51 @@
+{
+  "advisory": {
+    "fix_id": "FI0141396",
+    "apar": "DT502415",
+    "url": "https://www.ibm.com/mysupport/s/fix-information/aDrgJ000000A1pFSAS/fi0141396?language=en_US",
+    "product_id": "5770DG1",
+    "product_name": "IBM HTTP Server for i",
+    "cves": ["CVE-2026-93886", "CVE-2026-96119"],
+    "notes": "Fix Information FI0141396 dotyczy IBM i 7.5 (PTF SJ11644); pozostałe wersje pochodzą z tego samego APAR DT502415."
+  },
+  "required_ptfs": [
+    {
+      "os_release": "7.3",
+      "product_id": "5770DG1",
+      "ptf_id": "SJ11641",
+      "fix_id": "FI0141393",
+      "apar": "DT502415",
+      "description": "IBM HTTP Server for i - Web Administration GUI security fix"
+    },
+    {
+      "os_release": "7.4",
+      "product_id": "5770DG1",
+      "ptf_id": "SJ11643",
+      "fix_id": "FI0141395",
+      "apar": "DT502415",
+      "description": "IBM HTTP Server for i - Web Administration GUI security fix"
+    },
+    {
+      "os_release": "7.5",
+      "product_id": "5770DG1",
+      "ptf_id": "SJ11644",
+      "fix_id": "FI0141396",
+      "apar": "DT502415",
+      "description": "IBM HTTP Server for i - Web Administration GUI security fix"
+    },
+    {
+      "os_release": "7.6",
+      "product_id": "5770DG1",
+      "ptf_id": "SJ11645",
+      "fix_id": "FI0141397",
+      "apar": "DT502415",
+      "description": "IBM HTTP Server for i - Web Administration GUI security fix"
+    }
+  ],
+  "related_ptf_groups": [
+    "SF99952",
+    "SF99958",
+    "SF99738",
+    "SF99739"
+  ]
+}
