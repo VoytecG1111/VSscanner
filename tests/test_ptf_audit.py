@@ -1,24 +1,31 @@
 from __future__ import annotations
 
 import csv
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
+from ptf_checker.excel_loader import (
+    create_excel_template,
+    load_requirements_from_excel,
+    normalize_os_release,
+)
 from ptf_checker.ptf_audit import (
+    DEFAULT_IBMI_SQL_PATH,
     DEFAULT_REQUIREMENTS_PATH,
-    load_requirements,
+    load_requirements_json,
     main as ptf_cli_main,
     read_installed_ptfs_csv,
     run_sql_comparison,
+    sync_ibmi_sql_from_requirements,
 )
 
 
 class PtfAuditTests(unittest.TestCase):
     def test_applied_superseded_and_missing_ptfs(self) -> None:
-        requirements = load_requirements(DEFAULT_REQUIREMENTS_PATH)
+        requirements = load_requirements_json(DEFAULT_REQUIREMENTS_PATH)
         installed = [
-            # 7.3 -> SJ11641 bezpośrednio zastosowany
             {
                 "ptf_product_id": "5770DG1",
                 "ptf_identifier": "SJ11641",
@@ -26,7 +33,6 @@ class PtfAuditTests(unittest.TestCase):
                 "ptf_superseded_by_ptf": "",
                 "ptf_ipl_action": "NONE",
             },
-            # 7.4 -> SJ11643 zastąpiony przez SJ12000, który jest APPLIED
             {
                 "ptf_product_id": "5770DG1",
                 "ptf_identifier": "SJ11643",
@@ -41,7 +47,6 @@ class PtfAuditTests(unittest.TestCase):
                 "ptf_superseded_by_ptf": "",
                 "ptf_ipl_action": "NONE",
             },
-            # 7.5 -> SJ11644 tylko załadowany (czeka na IPL)
             {
                 "ptf_product_id": "5770DG1",
                 "ptf_identifier": "SJ11644",
@@ -49,7 +54,6 @@ class PtfAuditTests(unittest.TestCase):
                 "ptf_superseded_by_ptf": "",
                 "ptf_ipl_action": "TEMPORARY",
             },
-            # 7.6 -> SJ11645 brak w systemie
         ]
 
         summary = run_sql_comparison(requirements=requirements, installed_ptfs=installed)
@@ -60,6 +64,67 @@ class PtfAuditTests(unittest.TestCase):
         self.assertEqual(by_ptf["SJ11644"]["compliance_status"], "WYMAGA ZASTOSOWANIA / IPL")
         self.assertEqual(by_ptf["SJ11645"]["compliance_status"], "BRAK PTF NA SYSTEMIE")
         self.assertFalse(summary.all_compliant)
+
+    def test_excel_template_creation_loading_and_sql_sync(self) -> None:
+        self.assertEqual(normalize_os_release("V7R5M0"), "7.5")
+        self.assertEqual(normalize_os_release("7.4"), "7.4")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            xlsx_path = tmp_dir / "podatnosci.xlsx"
+            create_excel_template(
+                xlsx_path,
+                [
+                    {
+                        "fix_id": "FI0141396",
+                        "apar": "DT502415",
+                        "cve": "CVE-2026-93886",
+                        "os_release": "V7R5M0",
+                        "product_id": "5770DG1",
+                        "ptf_id": "SJ11644",
+                        "req_type": "MAIN",
+                        "option": "0000",
+                        "description": "Testowy opis z apostrofem 'ok'",
+                        "active": "TAK",
+                    },
+                    {
+                        "fix_id": "FI9999999",
+                        "apar": "DT999999",
+                        "cve": "CVE-2026-00000",
+                        "os_release": "7.5",
+                        "product_id": "5770SS1",
+                        "ptf_id": "SJ99999",
+                        "req_type": "MAIN",
+                        "option": "0000",
+                        "description": "Nieaktywny wiersz",
+                        "active": "NIE",
+                    },
+                ],
+                overwrite=True,
+            )
+            reqs = load_requirements_from_excel([xlsx_path])
+            self.assertEqual(len(reqs["required_ptfs"]), 1)
+            self.assertEqual(reqs["required_ptfs"][0]["os_release"], "7.5")
+            self.assertEqual(reqs["required_ptfs"][0]["ptf_id"], "SJ11644")
+
+            sql_copy = tmp_dir / "check_ptf_ibmi.sql"
+            shutil.copyfile(DEFAULT_IBMI_SQL_PATH, sql_copy)
+            sync_ibmi_sql_from_requirements(reqs, sql_copy)
+            sql_text = sql_copy.read_text(encoding="utf-8")
+            self.assertIn("SJ11644", sql_text)
+            self.assertIn("Testowy opis z apostrofem ''ok''", sql_text)
+            self.assertNotIn("SJ99999", sql_text)
+
+    def test_prereq_coreq_excel_parsing(self) -> None:
+        prereq_path = Path("Prereq i coreq.xlsx")
+        if not prereq_path.exists():
+            self.skipTest("Brak pliku Prereq i coreq.xlsx w katalogu testowym")
+        reqs = load_requirements_from_excel([prereq_path])
+        ptf_ids = {r["ptf_id"] for r in reqs["required_ptfs"]}
+        self.assertEqual(len(reqs["required_ptfs"]), 11)
+        self.assertIn("SJ08580", ptf_ids)
+        self.assertIn("SJ09003", ptf_ids)
+        self.assertTrue(all(r["os_release"] == "7.5" for r in reqs["required_ptfs"]))
 
     def test_csv_system_column_names_and_cli_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -74,9 +139,9 @@ class PtfAuditTests(unittest.TestCase):
             html_out = tmp_dir / "out.html"
             db_out = tmp_dir / "audit.db"
 
-            # Dla 7.5 SJ11644 jest zainstalowany -> kod wyjścia 0
             rc_ok = ptf_cli_main(
                 [
+                    "--no-sync-sql",
                     "--csv",
                     str(csv_in),
                     "--release",
@@ -99,8 +164,7 @@ class PtfAuditTests(unittest.TestCase):
             self.assertEqual(rows[0]["required_ptf"], "SJ11644")
             self.assertEqual(rows[0]["compliance_status"], "OK - ZAINSTALOWANY")
 
-            # Dla 7.6 SJ11645 brak -> kod wyjścia 2
-            rc_missing = ptf_cli_main(["--csv", str(csv_in), "--release", "7.6"])
+            rc_missing = ptf_cli_main(["--no-sync-sql", "--csv", str(csv_in), "--release", "7.6"])
             self.assertEqual(rc_missing, 2)
 
     def test_sample_csv_readable(self) -> None:

@@ -1,10 +1,13 @@
 -- Zapytanie porównawcze SQLite: porównuje tabelę required_ptfs z installed_ptfs
 SELECT
     r.os_release,
+    r.req_type,
     r.product_id,
     r.ptf_id AS required_ptf,
     r.fix_id,
     r.apar,
+    r.cve,
+    r.ptf_option,
     COALESCE(NULLIF(TRIM(p.ptf_loaded_status), ''), 'NOT INSTALLED') AS ptf_status,
     COALESCE(TRIM(p.ptf_superseded_by_ptf), '') AS superseded_by_ptf,
     COALESCE(TRIM(sup.ptf_loaded_status), '') AS superseding_ptf_status,
@@ -32,5 +35,5 @@ LEFT JOIN installed_ptfs p
 LEFT JOIN installed_ptfs sup
     ON UPPER(TRIM(sup.ptf_product_id)) = UPPER(TRIM(p.ptf_product_id))
    AND UPPER(TRIM(sup.ptf_identifier)) = UPPER(TRIM(p.ptf_superseded_by_ptf))
-WHERE (:os_release = '' OR TRIM(r.os_release) = TRIM(:os_release))
-ORDER BY r.os_release, r.product_id, r.ptf_id;
+WHERE (:os_release = '' OR TRIM(r.os_release) = '' OR TRIM(r.os_release) = TRIM(:os_release))
+ORDER BY r.os_release, r.req_type, r.product_id, r.ptf_id;

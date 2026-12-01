@@ -4,17 +4,24 @@ import argparse
 import csv
 import html
 import json
+import re
 import sqlite3
-import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .excel_loader import create_excel_template, load_requirements_from_excel
+
 PACKAGE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = PACKAGE_DIR.parent
+DEFAULT_EXCEL_PATH = PROJECT_ROOT / "podatnosci_ptf.xlsx"
 DEFAULT_REQUIREMENTS_PATH = PACKAGE_DIR / "required_ptfs.json"
 DEFAULT_COMPARE_SQL_PATH = PACKAGE_DIR / "sql" / "compare_sqlite.sql"
 DEFAULT_IBMI_SQL_PATH = PACKAGE_DIR / "sql" / "check_ptf_ibmi.sql"
+
+BEGIN_MARKER = "-- <BEGIN_AUTO_REQUIRED_PTFS>"
+END_MARKER = "-- <END_AUTO_REQUIRED_PTFS>"
 
 CSV_COLUMN_MAP: dict[str, str] = {
     "ptf_product_id": "ptf_product_id",
@@ -82,11 +89,85 @@ class AuditSummary:
         )
 
 
-def load_requirements(path: Path) -> dict[str, Any]:
+def _sql_literal(value: str) -> str:
+    escaped = value.replace("'", "''")
+    return f"'{escaped}'"
+
+
+def sync_ibmi_sql_from_requirements(
+    requirements: dict[str, Any],
+    sql_path: Path = DEFAULT_IBMI_SQL_PATH,
+) -> Path:
+    """Aktualizuje blok required_ptfs w check_ptf_ibmi.sql na podstawie danych wejściowych."""
+    req_rows = requirements.get("required_ptfs", [])
+    if not req_rows:
+        raise ValueError("Brak wierszy required_ptfs do zapisania w skrypcie SQL.")
+
+    value_lines: list[str] = []
+    for item in req_rows:
+        os_rel = _sql_literal(str(item.get("os_release", "")).strip())
+        prod_id = _sql_literal(str(item.get("product_id", "")).strip())
+        ptf_id = _sql_literal(str(item.get("ptf_id", "")).strip())
+        fix_id = _sql_literal(str(item.get("fix_id", "")).strip())
+        apar = _sql_literal(str(item.get("apar", "")).strip())
+        cve = _sql_literal(str(item.get("cve", "")).strip())
+        req_type = _sql_literal(str(item.get("req_type", "MAIN") or "MAIN").strip())
+        ptf_opt = _sql_literal(str(item.get("option", "")).strip())
+        desc = _sql_literal(str(item.get("description", "")).strip())
+        value_lines.append(
+            f"        ({os_rel}, {prod_id}, {ptf_id}, {fix_id}, {apar}, {cve}, {req_type}, {ptf_opt}, {desc})"
+        )
+
+    new_block = (
+        f"{BEGIN_MARKER}\n"
+        "required_ptfs (os_release, product_id, ptf_id, fix_id, apar, cve, req_type, ptf_option, description) AS (\n"
+        "    VALUES\n"
+        + ",\n".join(value_lines)
+        + "\n)\n"
+        f"{END_MARKER}"
+    )
+
+    content = sql_path.read_text(encoding="utf-8")
+    pattern = re.compile(
+        rf"{re.escape(BEGIN_MARKER)}.*?{re.escape(END_MARKER)}",
+        re.DOTALL,
+    )
+    if not pattern.search(content):
+        raise ValueError(f"Brak znaczników {BEGIN_MARKER} / {END_MARKER} w {sql_path}")
+
+    updated = pattern.sub(lambda _: new_block, content, count=1)
+    sql_path.write_text(updated, encoding="utf-8")
+    return sql_path
+
+
+def load_requirements_json(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if "required_ptfs" not in data or not isinstance(data["required_ptfs"], list):
         raise ValueError(f"Nieprawidłowy format pliku wymagań: {path}")
+    cves = ", ".join(data.get("advisory", {}).get("cves", []))
+    for item in data["required_ptfs"]:
+        item.setdefault("cve", cves)
+        item.setdefault("req_type", "MAIN")
+        item.setdefault("option", "0000")
     return data
+
+
+def resolve_requirements(
+    excel_paths: list[str] | None = None,
+    requirements_json: str | None = None,
+) -> tuple[dict[str, Any], list[Path]]:
+    """Ładuje wymagania z Excela (.xlsx) lub JSON. Domyślnie preferuje podatnosci_ptf.xlsx."""
+    if excel_paths:
+        paths = [Path(p) for p in excel_paths]
+        return load_requirements_from_excel(paths), paths
+
+    if requirements_json:
+        return load_requirements_json(Path(requirements_json)), []
+
+    if DEFAULT_EXCEL_PATH.exists():
+        return load_requirements_from_excel([DEFAULT_EXCEL_PATH]), [DEFAULT_EXCEL_PATH]
+
+    return load_requirements_json(DEFAULT_REQUIREMENTS_PATH), []
 
 
 def read_installed_ptfs_csv(csv_path: Path) -> list[dict[str, str]]:
@@ -263,6 +344,9 @@ def init_sqlite_schema(conn: sqlite3.Connection) -> None:
             ptf_id TEXT NOT NULL,
             fix_id TEXT DEFAULT '',
             apar TEXT DEFAULT '',
+            cve TEXT DEFAULT '',
+            req_type TEXT DEFAULT 'MAIN',
+            ptf_option TEXT DEFAULT '',
             description TEXT DEFAULT ''
         );
 
@@ -310,14 +394,18 @@ def run_sql_comparison(
                 str(item.get("ptf_id", "")).strip(),
                 str(item.get("fix_id", "")).strip(),
                 str(item.get("apar", "")).strip(),
+                str(item.get("cve", "")).strip(),
+                str(item.get("req_type", "MAIN") or "MAIN").strip(),
+                str(item.get("option", "")).strip(),
                 str(item.get("description", "")).strip(),
             )
             for item in requirements.get("required_ptfs", [])
         ]
         conn.executemany(
             """
-            INSERT INTO required_ptfs (os_release, product_id, ptf_id, fix_id, apar, description)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO required_ptfs (
+                os_release, product_id, ptf_id, fix_id, apar, cve, req_type, ptf_option, description
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             req_rows,
         )
@@ -396,11 +484,16 @@ def print_audit_report(summary: AuditSummary) -> None:
 
     for idx, row in enumerate(summary.rows, start=1):
         status = row["compliance_status"]
+        fix_part = f" ({row['fix_id']})" if row.get("fix_id") else ""
+        opt_part = f" opc.{row['ptf_option']}" if row.get("ptf_option") else ""
         print(
-            f"\n{idx}. [{status}] Wersja {row['os_release']} | "
-            f"Produkt {row['product_id']} | Wymagany PTF: {row['required_ptf']} ({row['fix_id']})"
+            f"\n{idx}. [{status}] Wersja {row['os_release'] or '-'} | "
+            f"[{row.get('req_type', 'MAIN')}] Produkt {row['product_id']}{opt_part} | "
+            f"Wymagany PTF: {row['required_ptf']}{fix_part}"
         )
         print(f"   Status w QSYS2.PTF_INFO: {row['ptf_status']}")
+        if row.get("cve"):
+            print(f"   CVE: {row['cve']}")
         if row["superseded_by_ptf"]:
             sup_stat = row["superseding_ptf_status"] or "brak wpisu w eksporcie"
             print(f"   Zastąpiony przez: {row['superseded_by_ptf']} (status: {sup_stat})")
@@ -422,10 +515,13 @@ def export_audit_csv(summary: AuditSummary, output_path: Path) -> Path:
     fieldnames = [
         "host_name",
         "os_release",
+        "req_type",
         "product_id",
         "required_ptf",
         "fix_id",
         "apar",
+        "cve",
+        "ptf_option",
         "ptf_status",
         "superseded_by_ptf",
         "superseding_ptf_status",
@@ -454,8 +550,12 @@ def export_audit_html(summary: AuditSummary, output_path: Path) -> Path:
             "<tr>"
             f'<td><span class="badge {cls}">{html.escape(comp)}</span></td>'
             f"<td>{html.escape(str(r['os_release']))}</td>"
+            f"<td>{html.escape(str(r.get('req_type', 'MAIN')))}</td>"
             f"<td><code>{html.escape(str(r['product_id']))}</code></td>"
-            f"<td><strong>{html.escape(str(r['required_ptf']))}</strong> ({html.escape(str(r['fix_id']))})</td>"
+            f"<td><strong>{html.escape(str(r['required_ptf']))}</strong>"
+            + (f" ({html.escape(str(r['fix_id']))})" if r.get("fix_id") else "")
+            + "</td>"
+            f"<td>{html.escape(str(r.get('cve') or '-'))}</td>"
             f"<td>{html.escape(str(r['ptf_status']))}</td>"
             f"<td>{html.escape(str(r['superseded_by_ptf'] or '-'))}"
             + (f" ({html.escape(str(r['superseding_ptf_status']))})" if r["superseding_ptf_status"] else "")
@@ -490,7 +590,7 @@ def export_audit_html(summary: AuditSummary, output_path: Path) -> Path:
   <table>
     <thead>
       <tr>
-        <th>Zgodność</th><th>IBM i</th><th>Produkt</th><th>Wymagany PTF</th><th>Status na systemie</th><th>Zastępujący PTF</th>
+        <th>Zgodność</th><th>IBM i</th><th>Typ</th><th>Produkt</th><th>Wymagany PTF</th><th>CVE</th><th>Status na systemie</th><th>Zastępujący PTF</th>
       </tr>
     </thead>
     <tbody>
@@ -507,12 +607,16 @@ def export_audit_html(summary: AuditSummary, output_path: Path) -> Path:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="check_ptf",
-        description="Porównuje stan zainstalowanych PTF-ów na IBM i (SQL / QSYS2.PTF_INFO) z wymaganiami IBM (np. FI0141396).",
+        description="Wczytuje wymagane PTF-y z Excela (.xlsx), automatycznie aktualizuje skrypt SQL IBM i oraz porównuje stan PTF-ów na systemie.",
+    )
+    parser.add_argument(
+        "--excel",
+        action="append",
+        help="Ścieżka do pliku Excel (.xlsx) z podatnościami / PTF-ami (można podać wiele razy). Domyślnie: podatnosci_ptf.xlsx.",
     )
     parser.add_argument(
         "--requirements",
-        default=str(DEFAULT_REQUIREMENTS_PATH),
-        help="Plik JSON z wymaganymi PTF-ami (domyślnie: ptf_checker/required_ptfs.json).",
+        help="Alternatywny plik JSON z wymaganymi PTF-ami zamiast Excela.",
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
@@ -544,9 +648,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--csv-out", help="Zapisz raport porównania do pliku CSV.")
     parser.add_argument("--html-out", help="Zapisz raport porównania do pliku HTML.")
     parser.add_argument(
+        "--sync-sql",
+        action="store_true",
+        help="Zaktualizuj plik ptf_checker/sql/check_ptf_ibmi.sql danymi z Excela i zakończ.",
+    )
+    parser.add_argument(
+        "--no-sync-sql",
+        action="store_true",
+        help="Nie nadpisuj ptf_checker/sql/check_ptf_ibmi.sql podczas tego uruchomienia.",
+    )
+    parser.add_argument(
+        "--init-excel",
+        action="store_true",
+        help="Utwórz domyślny szablon podatnosci_ptf.xlsx, jeśli jeszcze nie istnieje.",
+    )
+    parser.add_argument(
         "--print-sql",
         action="store_true",
-        help="Wypisz gotowy skrypt SQL dla IBM i (ACS Run SQL Scripts) i zakończ.",
+        help="Zaktualizuj (jeśli jest Excel) i wypisz gotowy skrypt SQL dla IBM i.",
     )
     return parser
 
@@ -555,11 +674,33 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.init_excel:
+        seed = load_requirements_json(DEFAULT_REQUIREMENTS_PATH)
+        target = Path(args.excel[0]) if args.excel else DEFAULT_EXCEL_PATH
+        created = create_excel_template(target, seed["required_ptfs"], overwrite=False)
+        print(f"Plik Excel gotowy: {created.resolve()}")
+        return 0
+
+    requirements, excel_used = resolve_requirements(
+        excel_paths=args.excel,
+        requirements_json=args.requirements,
+    )
+
+    if excel_used and not args.no_sync_sql:
+        sync_ibmi_sql_from_requirements(requirements, DEFAULT_IBMI_SQL_PATH)
+
+    if args.sync_sql:
+        if not excel_used:
+            sync_ibmi_sql_from_requirements(requirements, DEFAULT_IBMI_SQL_PATH)
+        print(
+            f"Zaktualizowano {DEFAULT_IBMI_SQL_PATH} ({len(requirements['required_ptfs'])} pozycji PTF)."
+        )
+        return 0
+
     if args.print_sql:
         print(DEFAULT_IBMI_SQL_PATH.read_text(encoding="utf-8"))
         return 0
 
-    requirements = load_requirements(Path(args.requirements))
     req_products = [str(r["product_id"]) for r in requirements.get("required_ptfs", [])]
     group_names = [str(g) for g in requirements.get("related_ptf_groups", [])]
 
@@ -581,7 +722,7 @@ def main(argv: list[str] | None = None) -> int:
         os_release = args.release
         groups = []
     else:
-        parser.error("Podaj źródło danych: --csv <plik.csv>, --dsn <DSN>, --host <IP> lub --print-sql.")
+        parser.error("Podaj źródło stanu systemu: --csv <plik.csv>, --dsn <DSN>, --host <IP>, --sync-sql lub --print-sql.")
         return 1
 
     summary = run_sql_comparison(
