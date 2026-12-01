@@ -6,6 +6,7 @@ import html
 import json
 import re
 import sqlite3
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -217,6 +218,28 @@ def read_installed_ptfs_csv(csv_path: Path) -> list[dict[str, str]]:
     return records
 
 
+def _select_ibmi_odbc_driver(available_drivers: list[str], preferred: str) -> str | None:
+    """Wybiera zainstalowany sterownik ODBC dla IBM i."""
+    if not available_drivers:
+        return None
+    by_cf = {d.casefold(): d for d in available_drivers}
+    candidates = [
+        preferred,
+        "IBM i Access ODBC Driver",
+        "IBM i Access ODBC Driver 64-bit",
+        "iSeries Access ODBC Driver",
+        "Client Access ODBC Driver (32-bit)",
+    ]
+    for cand in candidates:
+        if cand and cand.casefold() in by_cf:
+            return by_cf[cand.casefold()]
+    for drv in available_drivers:
+        cf = drv.casefold()
+        if "ibm i" in cf or "iseries" in cf or "as/400" in cf:
+            return drv
+    return None
+
+
 def _connect_ibmi(
     dsn: str = "",
     host: str = "",
@@ -230,6 +253,7 @@ def _connect_ibmi(
         try:
             import pyodbc  # type: ignore
 
+            available_drivers = list(pyodbc.drivers())
             if dsn:
                 conn_str = f"DSN={dsn};"
                 if user:
@@ -237,14 +261,40 @@ def _connect_ibmi(
                 if password:
                     conn_str += f"PWD={password};"
             elif host:
-                conn_str = f"DRIVER={{{driver}}};SYSTEM={host};"
+                selected_driver = _select_ibmi_odbc_driver(available_drivers, driver)
+                if not selected_driver:
+                    drivers_list = ", ".join(available_drivers) if available_drivers else "brak"
+                    raise RuntimeError(
+                        "Nie znaleziono sterownika ODBC dla IBM i w tym środowisku Windows (64-bit).\n"
+                        f"Zainstalowane sterowniki ODBC: {drivers_list}.\n"
+                        "Rozwiązania:\n"
+                        "  1. Zainstaluj pakiet 'IBM i Access Client Solutions - Windows Application Package' (sterownik ODBC 64-bit)\n"
+                        "     lub wskaż nazwę zainstalowanego sterownika przez --driver \"NAZWA\".\n"
+                        "  2. Alternatywnie uruchom zapytanie z ptf_checker/sql/check_ptf_ibmi.sql bezpośrednio w ACS (Run SQL Scripts)\n"
+                        "     albo wyeksportuj QSYS2.PTF_INFO do pliku CSV i uruchom: python check_ptf.py --csv eksport.csv"
+                    )
+                conn_str = f"DRIVER={{{selected_driver}}};SYSTEM={host};"
                 if user:
                     conn_str += f"UID={user};"
                 if password:
                     conn_str += f"PWD={password};"
             else:
                 raise ValueError("Podaj --dsn lub --host dla połączenia ODBC z IBM i.")
-            return pyodbc.connect(conn_str, autocommit=True), "pyodbc"
+
+            try:
+                return pyodbc.connect(conn_str, autocommit=True), "pyodbc"
+            except pyodbc.Error as exc:
+                if "IM002" in str(exc):
+                    sources = pyodbc.dataSources()
+                    dsn_info = ", ".join(sources.keys()) if sources else "brak"
+                    raise RuntimeError(
+                        f"Błąd ODBC [IM002]: Nie odnaleziono źródła danych / sterownika.\n"
+                        f"Dostępne DSN (64-bit): {dsn_info}.\n"
+                        f"Zainstalowane sterowniki (64-bit): {', '.join(available_drivers) or 'brak'}.\n"
+                        "Sprawdź czy sterownik IBM i ODBC (lub DSN) jest zainstalowany w wersji 64-bitowej zgodnej z Pythonem, "
+                        "albo użyj trybu offline z eksportem z ACS: python check_ptf.py --csv eksport.csv"
+                    ) from exc
+                raise
         except ImportError:
             if backend == "pyodbc":
                 raise RuntimeError("Brak pakietu 'pyodbc'. Zainstaluj: pip install pyodbc")
@@ -704,25 +754,29 @@ def main(argv: list[str] | None = None) -> int:
     req_products = [str(r["product_id"]) for r in requirements.get("required_ptfs", [])]
     group_names = [str(g) for g in requirements.get("related_ptf_groups", [])]
 
-    if args.dsn or args.host:
-        host_name, detected_release, installed_ptfs, groups = fetch_from_ibmi_sql(
-            product_ids=req_products,
-            group_names=group_names,
-            dsn=args.dsn or "",
-            host=args.host or "",
-            user=args.user,
-            password=args.password,
-            driver=args.driver,
-            backend=args.backend,
-        )
-        os_release = args.release or detected_release
-    elif args.csv:
-        installed_ptfs = read_installed_ptfs_csv(Path(args.csv))
-        host_name = Path(args.csv).stem
-        os_release = args.release
-        groups = []
-    else:
-        parser.error("Podaj źródło stanu systemu: --csv <plik.csv>, --dsn <DSN>, --host <IP>, --sync-sql lub --print-sql.")
+    try:
+        if args.dsn or args.host:
+            host_name, detected_release, installed_ptfs, groups = fetch_from_ibmi_sql(
+                product_ids=req_products,
+                group_names=group_names,
+                dsn=args.dsn or "",
+                host=args.host or "",
+                user=args.user,
+                password=args.password,
+                driver=args.driver,
+                backend=args.backend,
+            )
+            os_release = args.release or detected_release
+        elif args.csv:
+            installed_ptfs = read_installed_ptfs_csv(Path(args.csv))
+            host_name = Path(args.csv).stem
+            os_release = args.release
+            groups = []
+        else:
+            parser.error("Podaj źródło stanu systemu: --csv <plik.csv>, --dsn <DSN>, --host <IP>, --sync-sql lub --print-sql.")
+            return 1
+    except (RuntimeError, FileNotFoundError, ValueError) as exc:
+        print(f"Błąd: {exc}", file=sys.stderr)
         return 1
 
     summary = run_sql_comparison(

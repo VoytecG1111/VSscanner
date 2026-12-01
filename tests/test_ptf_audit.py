@@ -14,6 +14,7 @@ from ptf_checker.excel_loader import (
 from ptf_checker.ptf_audit import (
     DEFAULT_IBMI_SQL_PATH,
     DEFAULT_REQUIREMENTS_PATH,
+    _select_ibmi_odbc_driver,
     load_requirements_json,
     main as ptf_cli_main,
     read_installed_ptfs_csv,
@@ -172,6 +173,17 @@ class PtfAuditTests(unittest.TestCase):
         rows = read_installed_ptfs_csv(sample_path)
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["ptf_identifier"], "SJ11644")
+
+    def test_select_ibmi_odbc_driver(self) -> None:
+        self.assertIsNone(_select_ibmi_odbc_driver(["SQL Server"], "IBM i Access ODBC Driver"))
+        self.assertEqual(
+            _select_ibmi_odbc_driver(["SQL Server", "iSeries Access ODBC Driver"], "IBM i Access ODBC Driver"),
+            "iSeries Access ODBC Driver",
+        )
+        self.assertEqual(
+            _select_ibmi_odbc_driver(["IBM i Access ODBC Driver 64-bit"], "IBM i Access ODBC Driver"),
+            "IBM i Access ODBC Driver 64-bit",
+        )
 
 
 if __name__ == "__main__":
